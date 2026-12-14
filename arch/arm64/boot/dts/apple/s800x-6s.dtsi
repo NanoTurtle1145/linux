@@ -84,3 +84,52 @@
 		};
 	};
 };
+/*
+ * Camera supplies for the ISP. The Antigua PMIC exposes these as its own
+ * regulators; the driver for them is not part of this tree yet, so describe
+ * them as fixed supplies that the ISP can enable. The PMIC debounces the
+ * actual rail, which is what the camera needs at bring-up.
+ */
+/ {
+	cam_avdd2: regulator-cam-avdd2 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-avdd2";
+		gpio = <&pinctrl_ap 194 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&pinctrl_ap {
+	/* ADT isp function-sensor_extclk and _extclk2 */
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(49, 0)>,
+			 <APPLE_PINMUX(53, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(49, 1)>,
+			 <APPLE_PINMUX(53, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(49, 2)>,
+			 <APPLE_PINMUX(53, 2)>;
+	};
+};
+
+&isp {
+	cam-avdd2-supply = <&cam_avdd2>;
+	rear-shutdown-gpios = <&pinctrl_ap 48 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 52 GPIO_ACTIVE_HIGH>;
+	strobe-gpios = <&pinctrl_ap 74 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s8000.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};

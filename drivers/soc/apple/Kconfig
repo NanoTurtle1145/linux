@@ -62,6 +62,13 @@ config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
 
+config APPLE_SIO_CORE
+	tristate "Apple SmartIO core"
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  The SmartIO block's command queues and endpoint management shared by
+	  the DMA and serial drivers.
+
 endmenu
 
 endif

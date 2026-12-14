@@ -879,6 +879,7 @@ static int apple_pcie_probe(struct platform_device *pdev)
 
 static const struct of_device_id apple_pcie_of_match[] = {
 	{ .compatible = "apple,t6020-pcie",	.data = &t602x_hw },
+	{ .compatible = "apple,s8000-pcie",	.data = &t8103_hw },
 	{ .compatible = "apple,pcie",		.data = &t8103_hw },
 	{ }
 };

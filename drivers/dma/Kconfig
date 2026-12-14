@@ -85,6 +85,23 @@ config AMCC_PPC440SPE_ADMA
 	help
 	  Enable support for the AMCC PPC440SPe RAID engines.
 
+config APPLE_SIO_DMA
+	tristate "Apple SmartIO DMA controller"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_SIO_CORE
+	select DMA_ENGINE
+	select DMA_VIRTUAL_CHANNELS
+	help
+	  The SmartIO DMA engine used by the camera, audio and other I/O blocks.
+
+config APPLE_SIO_RTKIT
+	tristate "Apple SmartIO RTKit endpoints"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_SIO_CORE
+	select APPLE_RTKIT
+	help
+	  The SmartIO endpoints that speak to the AOP through RTKit.
+
 config APPLE_ADMAC
 	tristate "Apple ADMAC support"
 	depends on ARCH_APPLE || COMPILE_TEST

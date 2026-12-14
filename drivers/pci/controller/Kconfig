@@ -35,6 +35,15 @@ config PCIE_ALTERA_MSI
 	  Say Y here if you want PCIe MSI support for the Altera FPGA.
 	  This MSI driver supports Altera MSI to GIC controller IP.
 
+config PCIE_APPLE_H9P
+	tristate "Apple H9P PCIe controller (A9/A10/A11)"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on PCI && PCI_MSI
+	select PCI_HOST_COMMON
+	help
+	  The H9P-generation Apple PCIe root complex: the A9/S8003 storage
+	  port lives behind it.
+
 config PCIE_APPLE_MSI_DOORBELL_ADDR
 	hex
 	default 0xfffff000

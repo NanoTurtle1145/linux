@@ -13,6 +13,7 @@
 #include <linux/init.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/kstrtox.h>
 #include <linux/memremap.h>
 #include <linux/mm.h>
@@ -30,6 +31,9 @@
 
 #include "trace.h"
 #include "nvme.h"
+#include "pci-internal.h"
+
+#define PCI_DEVICE_ID_APPLE_ANS_NVME	0x2002
 
 #define SQ_SIZE(q)	((q)->q_depth << (q)->sqes)
 #define CQ_SIZE(q)	((q)->q_depth * sizeof(struct nvme_completion))
@@ -41,7 +45,6 @@
  * Arbitrary upper bound.
  */
 #define NVME_MAX_BYTES		SZ_8M
-#define NVME_MAX_NR_DESCRIPTORS	5
 
 /*
  * For data SGLs we support a single descriptors worth of SGL entries.
@@ -277,66 +280,9 @@ static bool noacpi;
 module_param(noacpi, bool, 0444);
 MODULE_PARM_DESC(noacpi, "disable acpi bios quirks");
 
-struct nvme_dev;
-struct nvme_queue;
-
 static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown);
 static void nvme_delete_io_queues(struct nvme_dev *dev);
 static void nvme_update_attrs(struct nvme_dev *dev);
-
-struct nvme_descriptor_pools {
-	struct dma_pool *large;
-	struct dma_pool *small;
-};
-
-/*
- * Represents an NVM Express device.  Each nvme_dev is a PCI function.
- */
-struct nvme_dev {
-	struct nvme_queue *queues;
-	struct blk_mq_tag_set tagset;
-	struct blk_mq_tag_set admin_tagset;
-	u32 __iomem *dbs;
-	struct device *dev;
-	unsigned online_queues;
-	unsigned max_qid;
-	unsigned io_queues[HCTX_MAX_TYPES];
-	unsigned int num_vecs;
-	u32 q_depth;
-	int io_sqes;
-	u32 db_stride;
-	void __iomem *bar;
-	unsigned long bar_mapped_size;
-	struct mutex shutdown_lock;
-	bool subsystem;
-	u64 cmb_size;
-	bool cmb_use_sqes;
-	u32 cmbsz;
-	u32 cmbloc;
-	struct nvme_ctrl ctrl;
-	u32 last_ps;
-	bool hmb;
-	struct sg_table *hmb_sgt;
-	mempool_t *dmavec_mempool;
-
-	/* shadow doorbell buffer support: */
-	__le32 *dbbuf_dbs;
-	dma_addr_t dbbuf_dbs_dma_addr;
-	__le32 *dbbuf_eis;
-	dma_addr_t dbbuf_eis_dma_addr;
-
-	/* host memory buffer support: */
-	u64 host_mem_size;
-	u32 nr_host_mem_descs;
-	u32 host_mem_descs_size;
-	dma_addr_t host_mem_descs_dma;
-	struct nvme_host_mem_buf_desc *host_mem_descs;
-	void **host_mem_desc_bufs;
-	unsigned int nr_allocated_queues;
-	unsigned int nr_write_queues;
-	unsigned int nr_poll_queues;
-	struct nvme_descriptor_pools descriptor_pools[];
-};
 
 static int io_queue_depth_set(const char *val, const struct kernel_param *kp)
 {
@@ -358,97 +304,6 @@ static inline struct nvme_dev *to_nvme_dev(struct nvme_ctrl *ctrl)
 {
 	return container_of(ctrl, struct nvme_dev, ctrl);
 }
-
-/*
- * An NVM Express queue.  Each device has at least two (one for admin
- * commands and one for I/O commands).
- */
-struct nvme_queue {
-	struct nvme_dev *dev;
-	struct nvme_descriptor_pools descriptor_pools;
-	spinlock_t sq_lock;
-	void *sq_cmds
-		__guarded_by(&sq_lock);
-	 /* only used for poll queues: */
-	spinlock_t cq_poll_lock ____cacheline_aligned_in_smp;
-	struct nvme_completion *cqes;
-	dma_addr_t sq_dma_addr;
-	dma_addr_t cq_dma_addr;
-	u32 __iomem *q_db;
-	u32 q_depth;
-	u16 cq_vector;
-	u16 cq_head;
-	u16 sq_tail
-		__guarded_by(&sq_lock);
-	u16 last_sq_tail
-		__guarded_by(&sq_lock);
-	u16 qid;
-	u8 cq_phase;
-	u8 sqes;
-	unsigned long flags;
-#define NVMEQ_ENABLED		0
-#define NVMEQ_SQ_CMB		1
-#define NVMEQ_DELETE_ERROR	2
-#define NVMEQ_POLLED		3
-	__le32 *dbbuf_sq_db;
-	__le32 *dbbuf_cq_db;
-	__le32 *dbbuf_sq_ei;
-	__le32 *dbbuf_cq_ei;
-	struct completion delete_done;
-};
-
-/* bits for iod->flags */
-enum nvme_iod_flags {
-	/* this command has been aborted by the timeout handler */
-	IOD_ABORTED		= 1U << 0,
-
-	/* uses the small descriptor pool */
-	IOD_SMALL_DESCRIPTOR	= 1U << 1,
-
-	/* single segment dma mapping */
-	IOD_SINGLE_SEGMENT	= 1U << 2,
-
-	/* Data payload contains p2p memory */
-	IOD_DATA_P2P		= 1U << 3,
-
-	/* Metadata contains p2p memory */
-	IOD_META_P2P		= 1U << 4,
-
-	/* Data payload contains MMIO memory */
-	IOD_DATA_MMIO		= 1U << 5,
-
-	/* Metadata contains MMIO memory */
-	IOD_META_MMIO		= 1U << 6,
-
-	/* Metadata using non-coalesced MPTR */
-	IOD_SINGLE_META_SEGMENT	= 1U << 7,
-};
-
-struct nvme_dma_vec {
-	dma_addr_t addr;
-	unsigned int len;
-};
-
-/*
- * The nvme_iod describes the data in an I/O.
- */
-struct nvme_iod {
-	struct nvme_request req;
-	struct nvme_command cmd;
-	u8 flags;
-	u8 nr_descriptors;
-
-	size_t total_len;
-	struct dma_iova_state dma_state;
-	void *descriptors[NVME_MAX_NR_DESCRIPTORS];
-	struct nvme_dma_vec *dma_vecs;
-	unsigned int nr_dma_vecs;
-
-	dma_addr_t meta_dma;
-	size_t meta_total_len;
-	struct dma_iova_state meta_dma_state;
-	struct nvme_sgl_desc *meta_descriptor;
-};
 
 static inline unsigned int nvme_dbbuf_size(struct nvme_dev *dev)
 {
@@ -943,6 +798,10 @@ static void nvme_unmap_data(struct request *req)
 	struct device *dma_dev = nvmeq->dev->dev;
 	unsigned int attrs = 0;
 
+	if (nvmeq->dev->dma_ops && nvmeq->dev->dma_ops->unmap_data &&
+	    nvmeq->dev->dma_ops->unmap_data(req))
+		return;
+
 	if (iod->flags & IOD_SINGLE_SEGMENT) {
 		static_assert(offsetof(union nvme_data_ptr, prp1) ==
 				offsetof(union nvme_data_ptr, sgl.addr));
@@ -1257,6 +1116,12 @@ static blk_status_t nvme_map_data(struct request *req)
 	struct blk_dma_iter iter;
 	blk_status_t ret;
 
+	if (dev->dma_ops && dev->dma_ops->map_data) {
+		ret = dev->dma_ops->map_data(req);
+		if (ret != BLK_STS_NOTSUPP)
+			return ret;
+	}
+
 	/*
 	 * Try to skip the DMA iterator for single segment requests, as that
 	 * significantly improves performances for small I/O sizes.
@@ -1402,9 +1267,46 @@ static blk_status_t nvme_map_metadata(struct request *req)
 	return nvme_pci_setup_meta_mptr(req);
 }
 
+/*
+ * Fail closed before mapping DMA, including privileged ioctl/io_uring requests.
+ * The only I/O command is Read. Admin commands can inspect the controller and
+ * manage volatile queues/events, but cannot change namespaces or saved state.
+ */
+static bool nvme_readonly_cmd_allowed(u8 opcode, bool admin, u32 feature_id)
+{
+	if (!admin)
+		return opcode == nvme_cmd_read;
+
+	switch (opcode) {
+	case nvme_admin_delete_sq:
+	case nvme_admin_create_sq:
+	case nvme_admin_get_log_page:
+	case nvme_admin_delete_cq:
+	case nvme_admin_create_cq:
+	case nvme_admin_identify:
+	case nvme_admin_abort_cmd:
+	case nvme_admin_get_features:
+	case nvme_admin_async_event:
+		return true;
+	case nvme_admin_set_features:
+		/* No Save bit or reserved bits, and only volatile queue/event setup. */
+		return feature_id == NVME_FEAT_NUM_QUEUES ||
+		       feature_id == NVME_FEAT_ASYNC_EVENT;
+	default:
+		return false;
+	}
+}
+
+static bool nvme_primary_write_allowed(u8 opcode, bool admin, u32 nsid)
+{
+	return !admin && nsid == 1 &&
+	       (opcode == nvme_cmd_write || opcode == nvme_cmd_flush);
+}
+
 static blk_status_t nvme_prep_rq(struct request *req)
 {
 	struct nvme_iod *iod = blk_mq_rq_to_pdu(req);
+	struct nvme_queue *nvmeq = req->mq_hctx->driver_data;
 	blk_status_t ret;
 
 	iod->flags = 0;
@@ -1412,10 +1314,25 @@ static blk_status_t nvme_prep_rq(struct request *req)
 	iod->total_len = 0;
 	iod->meta_total_len = 0;
 	iod->nr_dma_vecs = 0;
+	iod->dma_vecs = NULL;
+	iod->dma_private = NULL;
 
 	ret = nvme_setup_cmd(req->q->queuedata, req);
 	if (ret)
 		return ret;
+
+	if (unlikely(nvmeq->dev->ctrl.quirks & NVME_QUIRK_READ_ONLY) &&
+	    !nvme_readonly_cmd_allowed(iod->cmd.common.opcode, !nvmeq->qid,
+				      le32_to_cpu(iod->cmd.features.fid)) &&
+	    !((nvmeq->dev->ctrl.quirks & NVME_QUIRK_PRIMARY_NS_WRITES) &&
+	      nvme_primary_write_allowed(iod->cmd.common.opcode, !nvmeq->qid,
+					le32_to_cpu(iod->cmd.common.nsid)))) {
+		dev_warn_ratelimited(nvmeq->dev->dev,
+			"read-only bring-up: rejected %s opcode %#x\n",
+			nvmeq->qid ? "I/O" : "admin", iod->cmd.common.opcode);
+		ret = BLK_STS_PROTECTION;
+		goto out_free_cmd;
+	}
 
 	if (blk_rq_nr_phys_segments(req)) {
 		ret = nvme_map_data(req);
@@ -1578,7 +1495,8 @@ static inline void nvme_handle_cqe(struct nvme_queue *nvmeq,
 	 * aborts.  We don't even bother to allocate a struct request
 	 * for them but rather special case them here.
 	 */
-	if (unlikely(nvme_is_aen_req(nvmeq->qid, command_id))) {
+	if (unlikely(!nvmeq->qid && nvme_tag_from_cid(command_id) >=
+		     nvmeq->dev->ctrl.aq_depth - NVME_NR_AEN_COMMANDS)) {
 		nvme_complete_async_event(&nvmeq->dev->ctrl,
 				cqe->status, &cqe->result);
 		return;
@@ -1638,12 +1556,87 @@ static inline bool nvme_poll_cq(struct nvme_queue *nvmeq,
 	return found;
 }
 
+/*
+ * Apple ANS signals its admin and I/O completion queues through one MSI
+ * (NVME_QUIRK_SINGLE_VECTOR), and nvme-pci registers one action per queue on
+ * it. A completion that reaches one CQ after that queue's action has run,
+ * while another action is still acknowledging its own CQ, is not signalled
+ * again: the controller sends no further MSI while a CQ on the vector still
+ * holds a completion, and every later command waits for its timeout. So every
+ * invocation services all CQs on the vector, until a full pass finds nothing.
+ * The actions of one IRQ never run concurrently, so this needs no more locking
+ * than a single CQ. Threaded handlers can run concurrently and keep the
+ * per-queue behaviour.
+ *
+ * The pass that finds nothing is only final once the controller has seen the
+ * CQ doorbells written before it, and everything the controller wrote before
+ * that has reached memory: until then a completion can be posted to a CQ the
+ * controller still takes for non-empty, with no MSI, or be on its way behind
+ * the MSI that announced it. A register read orders both (it can't pass the
+ * posted doorbell writes, and its completion can't pass the controller's
+ * posted writes), so read one after an empty pass and look once more.
+ */
+static bool nvme_apple_ans_shared_vector(struct nvme_dev *dev)
+{
+	return dev->dma_ops == &nvme_pci_apple_ans_ops &&
+	       (dev->ctrl.quirks & NVME_QUIRK_SINGLE_VECTOR) &&
+	       !use_threaded_interrupts;
+}
+
+static bool nvme_apple_ans_vector_queue(struct nvme_queue *nvmeq, u16 vector)
+{
+	return test_bit(NVMEQ_ENABLED, &nvmeq->flags) &&
+	       !test_bit(NVMEQ_POLLED, &nvmeq->flags) &&
+	       nvmeq->cq_vector == vector;
+}
+
+/* Hard IRQ context only */
+static bool nvme_apple_ans_irq_vector(struct nvme_dev *dev, u16 vector,
+				      struct io_comp_batch *iob)
+{
+	bool found = false, flushed = false, more, enabled;
+	unsigned int i;
+
+	do {
+		more = false;
+		enabled = false;
+		for (i = 0; i < dev->ctrl.queue_count; i++) {
+			struct nvme_queue *nvmeq = &dev->queues[i];
+
+			if (!nvme_apple_ans_vector_queue(nvmeq, vector))
+				continue;
+			enabled = true;
+			if (nvme_poll_cq(nvmeq, nvmeq->qid ? iob : NULL))
+				more = true;
+		}
+		found |= more;
+
+		if (more) {
+			flushed = false;
+		} else if (enabled && !flushed) {
+			/* With no queue enabled the link can be down */
+			readl(dev->bar + NVME_REG_CSTS);
+			flushed = true;
+			more = true;
+		}
+	} while (more);
+
+	return found;
+}
+
 static irqreturn_t nvme_irq(int irq, void *data)
 {
 	struct nvme_queue *nvmeq = data;
+	struct nvme_dev *dev = nvmeq->dev;
 	DEFINE_IO_COMP_BATCH(iob);
+	bool found;
 
-	if (nvme_poll_cq(nvmeq, &iob)) {
+	if (nvme_apple_ans_shared_vector(dev))
+		found = nvme_apple_ans_irq_vector(dev, nvmeq->cq_vector, &iob);
+	else
+		found = nvme_poll_cq(nvmeq, &iob);
+
+	if (found) {
 		if (!rq_list_empty(&iob.req_list))
 			nvme_pci_complete_batch(&iob);
 		return IRQ_HANDLED;
@@ -1679,6 +1672,38 @@ static void nvme_poll_irqdisable(struct nvme_queue *nvmeq)
 	enable_irq(irq);
 }
 
+/*
+ * nvme_poll_irqdisable() for the shared Apple ANS vector: draining only the
+ * timed-out queue can't restart a vector while another CQ on it still holds a
+ * completion, so drain all of them.
+ */
+static void nvme_apple_ans_poll_vector_irqdisable(struct nvme_queue *nvmeq)
+{
+	struct nvme_dev *dev = nvmeq->dev;
+	int irq = pci_irq_vector(to_pci_dev(dev->dev), nvmeq->cq_vector);
+	unsigned int i;
+	bool more;
+
+	WARN_ON_ONCE(test_bit(NVMEQ_POLLED, &nvmeq->flags));
+
+	disable_irq(irq);
+	do {
+		more = false;
+		for (i = 0; i < dev->ctrl.queue_count; i++) {
+			struct nvme_queue *q = &dev->queues[i];
+
+			if (!nvme_apple_ans_vector_queue(q, nvmeq->cq_vector))
+				continue;
+
+			spin_lock(&q->cq_poll_lock);
+			if (nvme_poll_cq(q, NULL))
+				more = true;
+			spin_unlock(&q->cq_poll_lock);
+		}
+	} while (more);
+	enable_irq(irq);
+}
+
 static int nvme_poll(struct blk_mq_hw_ctx *hctx, struct io_comp_batch *iob)
 {
 	struct nvme_queue *nvmeq = hctx->driver_data;
@@ -1702,7 +1727,8 @@ static void nvme_pci_submit_async_event(struct nvme_ctrl *ctrl)
 	struct nvme_command c = { };
 
 	c.common.opcode = nvme_admin_async_event;
-	c.common.command_id = NVME_AQ_BLK_MQ_DEPTH;
+	/* NVME_AQ_BLK_MQ_DEPTH unless the admin queue was shrunk */
+	c.common.command_id = ctrl->aq_depth - NVME_NR_AEN_COMMANDS;
 
 	spin_lock(&nvmeq->sq_lock);
 	nvme_sq_copy_cmd(nvmeq, &c);
@@ -1927,6 +1953,8 @@ static enum blk_eh_timer_return nvme_timeout(struct request *req)
 	 */
 	if (test_bit(NVMEQ_POLLED, &nvmeq->flags))
 		nvme_poll(req->mq_hctx, NULL);
+	else if (nvme_apple_ans_shared_vector(dev))
+		nvme_apple_ans_poll_vector_irqdisable(nvmeq);
 	else
 		nvme_poll_irqdisable(nvmeq);
 
@@ -2350,6 +2378,7 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 	u32 aqa;
 	struct nvme_queue *nvmeq;
 
+	dev_info(dev->dev, "ANS debug: configure_admin_queue enter\n");
 	result = nvme_remap_bar(dev, db_bar_size(dev, 0));
 	if (result < 0)
 		return result;
@@ -2368,7 +2397,9 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 	 * commands to the admin queue ... and we don't know what memory that
 	 * might be pointing at!
 	 */
+	dev_info(dev->dev, "ANS debug: before nvme_disable_ctrl\n");
 	result = nvme_disable_ctrl(&dev->ctrl, false);
+	dev_info(dev->dev, "ANS debug: after nvme_disable_ctrl ret=%d\n", result);
 	if (result < 0) {
 		struct pci_dev *pdev = to_pci_dev(dev->dev);
 
@@ -2392,7 +2423,8 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 			"controller reset completed after pcie flr\n");
 	}
 
-	result = nvme_alloc_queue(dev, 0, NVME_AQ_DEPTH);
+	result = nvme_alloc_queue(dev, 0, dev->ctrl.aq_depth);
+	dev_info(dev->dev, "ANS debug: after alloc_queue ret=%d\n", result);
 	if (result)
 		return result;
 
@@ -2406,13 +2438,25 @@ static int nvme_pci_configure_admin_queue(struct nvme_dev *dev)
 	lo_hi_writeq(nvmeq->sq_dma_addr, dev->bar + NVME_REG_ASQ);
 	lo_hi_writeq(nvmeq->cq_dma_addr, dev->bar + NVME_REG_ACQ);
 
+	if (dev->dma_ops && dev->dma_ops->prepare_enable) {
+		dev_info(dev->dev, "ANS debug: before prepare_enable\n");
+		result = dev->dma_ops->prepare_enable(dev);
+		dev_info(dev->dev, "ANS debug: after prepare_enable ret=%d\n", result);
+		if (result)
+			return result;
+	}
+
+	dev_info(dev->dev, "ANS debug: before nvme_enable_ctrl\n");
 	result = nvme_enable_ctrl(&dev->ctrl);
+	dev_info(dev->dev, "ANS debug: after nvme_enable_ctrl ret=%d\n", result);
 	if (result)
 		return result;
 
 	nvmeq->cq_vector = 0;
 	nvme_init_queue(nvmeq, 0);
+	dev_info(dev->dev, "ANS debug: before queue_request_irq\n");
 	result = queue_request_irq(nvmeq);
+	dev_info(dev->dev, "ANS debug: after queue_request_irq ret=%d\n", result);
 	if (result) {
 		dev->online_queues--;
 		nvme_disable_ctrl(&dev->ctrl, false);
@@ -3215,7 +3259,8 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 	if (pci_enable_device_mem(pdev))
 		return result;
 
-	pci_set_master(pdev);
+	if (!dev->late_bus_master)
+		pci_set_master(pdev);
 
 	if (readl(dev->bar + NVME_REG_CSTS) == -1) {
 		dev_dbg(dev->ctrl.device, "reading CSTS register failed\n");
@@ -3266,12 +3311,23 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 	 * big enough so that we get 32 tags for the admin queue
 	 */
 	if ((dev->ctrl.quirks & NVME_QUIRK_SHARED_TAGS) &&
-	    (dev->q_depth < (NVME_AQ_DEPTH + 2))) {
-		dev->q_depth = NVME_AQ_DEPTH + 2;
+	    (dev->q_depth < (dev->ctrl.aq_depth + 2))) {
+		dev->q_depth = dev->ctrl.aq_depth + 2;
 		dev_warn(dev->ctrl.device, "IO queue depth clamped to %d\n",
 			 dev->q_depth);
 	}
+	if (dev->dma_ops && dev->dma_ops->queue_depth)
+		dev->q_depth = dev->dma_ops->queue_depth(dev, dev->q_depth);
 	dev->ctrl.sqsize = dev->q_depth - 1; /* 0's based queue depth */
+
+	if (dev->dma_ops && dev->dma_ops->preinit) {
+		result = dev->dma_ops->preinit(dev);
+		if (result)
+			goto free_irq;
+	}
+
+	if (dev->late_bus_master)
+		pci_set_master(pdev);
 
 	nvme_map_cmb(dev);
 
@@ -3310,11 +3366,58 @@ static bool nvme_pci_ctrl_is_dead(struct nvme_dev *dev)
 	return (csts & NVME_CSTS_CFS) || !(csts & NVME_CSTS_RDY);
 }
 
-static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown)
+/*
+ * A controller that loses power in sleep: after the shutdown notification
+ * completed, clear CC.EN, wait for RDY to drop and take the controller off
+ * the bus, as iOS does before it powers the port off. A controller that was
+ * shut down but is still enabled must not have its port power cycled.
+ */
+static int nvme_dev_stop_after_shutdown(struct nvme_dev *dev, int shutdown_ret)
+{
+	struct pci_dev *pdev = to_pci_dev(dev->dev);
+	struct nvme_ctrl *ctrl = &dev->ctrl;
+	u32 csts = ~0U, cc;
+	int ret, err;
+
+	ret = ctrl->ops->reg_read32(ctrl, NVME_REG_CSTS, &csts);
+	if (shutdown_ret || ret || (csts & NVME_CSTS_CFS) ||
+	    (csts & NVME_CSTS_SHST_MASK) != NVME_CSTS_SHST_CMPLT) {
+		pci_clear_master(pdev);
+		return -EBUSY;
+	}
+	ctrl->ctrl_config &= ~(NVME_CC_ENABLE | NVME_CC_SHN_MASK);
+	ret = ctrl->ops->reg_write32(ctrl, NVME_REG_CC, ctrl->ctrl_config);
+	if (!ret) {
+		ret = read_poll_timeout(ctrl->ops->reg_read32, err,
+					err || !(csts & NVME_CSTS_RDY),
+					1000, 2000000, false, ctrl,
+					NVME_REG_CSTS, &csts);
+		if (!ret)
+			ret = err;
+	}
+	if (ret)
+		goto block_dma;
+	cc = readl(dev->bar + NVME_REG_CC);
+	if ((csts & NVME_CSTS_CFS) ||
+	    (cc & (NVME_CC_ENABLE | NVME_CC_SHN_MASK)))
+		ret = -EBUSY;
+block_dma:
+	pci_clear_master(pdev);
+	return ret;
+}
+
+/*
+ * @stop: stop the controller for a sleep in which it loses power (implies
+ * @shutdown). Returns an error if the controller could not be stopped; it
+ * is disabled as far as possible and the caller has to reset it. If the I/O
+ * queues don't drain, nothing is stopped.
+ */
+static int __nvme_dev_disable(struct nvme_dev *dev, bool shutdown, bool stop)
 {
 	enum nvme_ctrl_state state = nvme_ctrl_state(&dev->ctrl);
 	struct pci_dev *pdev = to_pci_dev(dev->dev);
 	bool dead;
+	int ret = 0;
 
 	mutex_lock(&dev->shutdown_lock);
 	dead = nvme_pci_ctrl_is_dead(dev);
@@ -3325,15 +3428,30 @@ static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown)
 		 * Give the controller a chance to complete all entered requests
 		 * if doing a safe shutdown.
 		 */
-		if (!dead && shutdown)
-			nvme_wait_freeze_timeout(&dev->ctrl);
+		if (!dead && shutdown &&
+		    nvme_wait_freeze_timeout(&dev->ctrl) <= 0 && stop) {
+			nvme_unfreeze(&dev->ctrl);
+			mutex_unlock(&dev->shutdown_lock);
+			return -EBUSY;
+		}
 	}
 
 	nvme_quiesce_io_queues(&dev->ctrl);
 
+	if (stop && (dead || !dev->ctrl.queue_count))
+		ret = -EBUSY;
 	if (!dead && dev->ctrl.queue_count > 0) {
+		int shutdown_ret;
+
+		if (stop) {
+			nvme_sync_io_queues(&dev->ctrl);
+			if (dev->dma_ops && dev->dma_ops->drain)
+				ret = dev->dma_ops->drain(dev);
+		}
 		nvme_delete_io_queues(dev);
-		nvme_disable_ctrl(&dev->ctrl, shutdown);
+		shutdown_ret = nvme_disable_ctrl(&dev->ctrl, shutdown);
+		if (stop && !ret)
+			ret = nvme_dev_stop_after_shutdown(dev, shutdown_ret);
 		nvme_poll_irqdisable(&dev->queues[0]);
 	}
 	nvme_suspend_io_queues(dev);
@@ -3356,7 +3474,16 @@ static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown)
 		if (dev->ctrl.admin_q && !blk_queue_dying(dev->ctrl.admin_q))
 			nvme_unquiesce_admin_queue(&dev->ctrl);
 	}
+	if (stop && !ret && dev->dma_ops && dev->dma_ops->stopped)
+		ret = dev->dma_ops->stopped(dev);
 	mutex_unlock(&dev->shutdown_lock);
+
+	return ret;
+}
+
+static void nvme_dev_disable(struct nvme_dev *dev, bool shutdown)
+{
+	__nvme_dev_disable(dev, shutdown, false);
 }
 
 static int nvme_disable_prepare_reset(struct nvme_dev *dev, bool shutdown)
@@ -3393,6 +3520,8 @@ static void nvme_pci_free_ctrl(struct nvme_ctrl *ctrl)
 	struct nvme_dev *dev = to_nvme_dev(ctrl);
 
 	nvme_free_tagset(dev);
+	if (dev->dma_ops && dev->dma_ops->exit)
+		dev->dma_ops->exit(dev);
 	put_device(dev->dev);
 	kfree(dev->queues);
 	kfree(dev);
@@ -3413,6 +3542,16 @@ static void nvme_reset_work(struct work_struct *work)
 	}
 
 	/*
+	 * The host bridge cut the device off, for instance because its link
+	 * did not come back after a sleep. Fail without touching it: its BAR
+	 * leads nowhere.
+	 */
+	if (pci_dev_is_disconnected(to_pci_dev(dev->dev))) {
+		result = -ENODEV;
+		goto out;
+	}
+
+	/*
 	 * If we're called to reset a live controller first shut it down before
 	 * moving on.
 	 */
@@ -3424,6 +3563,15 @@ static void nvme_reset_work(struct work_struct *work)
 	result = nvme_pci_enable(dev);
 	if (result)
 		goto out_unlock;
+	if (!dev->ctrl.admin_q) {
+		/* First enable, deferred from nvme_probe() (Apple ANS) */
+		result = nvme_alloc_admin_tag_set(&dev->ctrl,
+						  &dev->admin_tagset,
+						  &nvme_mq_admin_ops,
+						  sizeof(struct nvme_iod));
+		if (result)
+			goto out_unlock;
+	}
 	nvme_unquiesce_admin_queue(&dev->ctrl);
 	mutex_unlock(&dev->shutdown_lock);
 
@@ -3512,13 +3660,23 @@ static void nvme_reset_work(struct work_struct *work)
 
 static int nvme_pci_reg_read32(struct nvme_ctrl *ctrl, u32 off, u32 *val)
 {
-	*val = readl(to_nvme_dev(ctrl)->bar + off);
+	struct nvme_dev *dev = to_nvme_dev(ctrl);
+
+	if (off == NVME_REG_CSTS && dev->dma_ops && dev->dma_ops->read_csts)
+		return dev->dma_ops->read_csts(dev, val);
+
+	*val = readl(dev->bar + off);
 	return 0;
 }
 
 static int nvme_pci_reg_write32(struct nvme_ctrl *ctrl, u32 off, u32 val)
 {
-	writel(val, to_nvme_dev(ctrl)->bar + off);
+	struct nvme_dev *dev = to_nvme_dev(ctrl);
+
+	if (off == NVME_REG_CC && dev->dma_ops && dev->dma_ops->write_cc)
+		return dev->dma_ops->write_cc(dev, val);
+
+	writel(val, dev->bar + off);
 	return 0;
 }
 
@@ -3729,10 +3887,23 @@ static struct nvme_dev *nvme_pci_alloc_dev(struct pci_dev *pdev,
 		quirks |= qentry->enabled_quirks;
 		quirks &= ~qentry->disabled_quirks;
 	}
+	if (nvme_pci_apple_ans_match(pdev)) {
+		dev->dma_ops = &nvme_pci_apple_ans_ops;
+		/* One MSI and shared tags, as for 106b:2002 */
+		quirks |= NVME_QUIRK_SINGLE_VECTOR | NVME_QUIRK_SHARED_TAGS;
+		quirks |= nvme_pci_apple_ans_quirks(pdev);
+	}
+	if (dev->dma_ops) {
+		ret = dev->dma_ops->init(dev, node);
+		if (ret)
+			goto out_put_device;
+	}
 	ret = nvme_init_ctrl(&dev->ctrl, &pdev->dev, &nvme_pci_ctrl_ops,
 			     quirks);
 	if (ret)
 		goto out_put_device;
+	if (dev->dma_ops && dev->dma_ops->admin_queue_depth)
+		dev->ctrl.aq_depth = dev->dma_ops->admin_queue_depth;
 
 	if (dev->ctrl.quirks & NVME_QUIRK_DMA_ADDRESS_BITS_48)
 		dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(48));
@@ -3748,11 +3919,17 @@ static struct nvme_dev *nvme_pci_alloc_dev(struct pci_dev *pdev,
 	dev->ctrl.max_hw_sectors = min_t(u32,
 			NVME_MAX_BYTES >> SECTOR_SHIFT,
 			dma_opt_mapping_size(&pdev->dev) >> 9);
+	if (dev->dma_ops && dev->dma_ops->max_hw_sectors)
+		dev->ctrl.max_hw_sectors =
+			dev->dma_ops->max_hw_sectors(dev,
+						     dev->ctrl.max_hw_sectors);
 	dev->ctrl.max_segments = NVME_MAX_SEGS;
 	dev->ctrl.max_integrity_segments = 1;
 	return dev;
 
 out_put_device:
+	if (dev->dma_ops && dev->dma_ops->exit)
+		dev->dma_ops->exit(dev);
 	put_device(dev->dev);
 	kfree(dev->queues);
 out_free_dev:
@@ -3782,6 +3959,24 @@ static int nvme_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto out_dev_unmap;
 
 	dev_info(dev->ctrl.device, "pci function %s\n", dev_name(&pdev->dev));
+
+	/*
+	 * Apple ANS: do the first enable from reset_work, as nvme-pci did before
+	 * it became synchronous. The probe runs in the async domain that
+	 * kernel_init() waits for before it starts /init, and an ANS bring-up
+	 * that hangs or waits out CAP.TO (minutes) would otherwise keep
+	 * userspace from starting and reporting the failure.
+	 */
+	if (dev->dma_ops == &nvme_pci_apple_ans_ops) {
+		if (!nvme_change_ctrl_state(&dev->ctrl, NVME_CTRL_RESETTING)) {
+			result = -EBUSY;
+			goto out_release_iod_mempool;
+		}
+		pci_set_drvdata(pdev, dev);
+		queue_work(nvme_reset_wq, &dev->ctrl.reset_work);
+		nvme_put_ctrl(&dev->ctrl);
+		return 0;
+	}
 
 	result = nvme_pci_enable(dev);
 	if (result)
@@ -3961,6 +4156,23 @@ static int nvme_suspend(struct device *dev)
 	int ret = -EBUSY;
 
 	ndev->last_ps = U32_MAX;
+
+	/*
+	 * The controller loses power: stop it completely. If that fails, bring
+	 * it back with a reset and refuse the sleep.
+	 */
+	if (ndev->sleep_stop) {
+		if (!nvme_wait_reset(ctrl))
+			return -EBUSY;
+		ret = __nvme_dev_disable(ndev, true, true);
+		if (ret) {
+			dev_err(dev, "controller not stopped for sleep: %d\n",
+				ret);
+			nvme_try_sched_reset(ctrl);
+			return -EBUSY;
+		}
+		return 0;
+	}
 
 	/*
 	 * The platform does not remove power for a kernel managed suspend so
@@ -4295,6 +4507,9 @@ static const struct pci_device_id nvme_id_table[] = {
 		 */
 		.driver_data = NVME_QUIRK_SINGLE_VECTOR |
 				NVME_QUIRK_QDEPTH_ONE },
+	{ PCI_DEVICE(PCI_VENDOR_ID_APPLE, PCI_DEVICE_ID_APPLE_ANS_NVME),
+		.driver_data = NVME_QUIRK_SINGLE_VECTOR |
+				NVME_QUIRK_SHARED_TAGS },
 	{ PCI_DEVICE(PCI_VENDOR_ID_APPLE, 0x2003) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_APPLE, 0x2005),
 		.driver_data = NVME_QUIRK_SINGLE_VECTOR |

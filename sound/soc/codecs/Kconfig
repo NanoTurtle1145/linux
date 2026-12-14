@@ -1028,6 +1028,18 @@ config SND_SOC_CS42L56
 	tristate "Cirrus Logic CS42L56 CODEC"
 	depends on I2C && INPUT
 
+config SND_SOC_CS42L71
+	tristate "Cirrus Logic CS42L71 CODEC"
+	depends on SPI_MASTER
+	help
+	  Enable support for Cirrus Logic CS42L71 headphone codec.
+
+config SND_SOC_CS35L19
+	tristate "Cirrus Logic CS35L19 Speaker Amplifier"
+	depends on I2C
+	help
+	  Enable support for Cirrus Logic CS35L19 speaker amplifier.
+
 config SND_SOC_CS42L73
 	tristate "Cirrus Logic CS42L73 CODEC"
 	depends on I2C

@@ -897,3 +897,7 @@ obj-$(CONFIG_SND_SOC_LPASS_TX_MACRO)	+= snd-soc-lpass-tx-macro.o
 
 # Mux
 obj-$(CONFIG_SND_SOC_SIMPLE_MUX)	+= snd-soc-simple-mux.o
+snd-soc-cs42l71-objs := cs42l71.o
+obj-$(CONFIG_SND_SOC_CS42L71) += snd-soc-cs42l71.o
+snd-soc-cs35l19-objs := cs35l19.o
+obj-$(CONFIG_SND_SOC_CS35L19) += snd-soc-cs35l19.o

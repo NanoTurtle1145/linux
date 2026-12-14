@@ -66,3 +66,4 @@ obj-$(CONFIG_ARM64) += pci-thunder-pem.o
 obj-$(CONFIG_ARM64) += pci-xgene.o
 endif
 endif
+obj-$(CONFIG_PCIE_APPLE_H9P) += pcie-apple-h9p.o

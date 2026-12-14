@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config APFS_FS
+	tristate "Apple File System (APFS) support"
+	help
+	  APFS is the file system used by Apple's iOS and macOS.
+	  Say Y to build it in (required for Android first-stage init on iOS).

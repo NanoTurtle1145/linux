@@ -11,6 +11,14 @@ config PCI_PWRCTRL_PWRSEQ
 	select POWER_SEQUENCING
 	select PCI_PWRCTRL
 
+config PCI_PWRCTRL_APPLE_WIFI
+	tristate "Apple WiFi PCI power control"
+	depends on PCI_PWRCTRL
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Power control for the Broadcom WiFi endpoint on Apple PCIe ports
+	  (REG_ON, device-wake, clkreq and PERST lines).
+
 config PCI_PWRCTRL_GENERIC
 	tristate "Generic PCI Power Control driver for PCI slots and endpoints"
 	select POWER_SEQUENCING

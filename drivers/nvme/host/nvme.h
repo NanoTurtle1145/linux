@@ -183,6 +183,8 @@ enum nvme_quirks {
 	 * Admin queue DMA buffers must be page aligned
 	 */
 	NVME_QUIRK_ADMIN_PAGE_ALIGN		= (1 << 23),
+	NVME_QUIRK_READ_ONLY			= (1 << 24),
+	NVME_QUIRK_PRIMARY_NS_WRITES		= (1 << 25),
 };
 
 static inline char *nvme_quirk_name(enum nvme_quirks q)
@@ -395,6 +397,7 @@ struct nvme_ctrl {
 	u32 dmrsl;
 	u16 oacs;
 	u16 sqsize;
+	u16 aq_depth;	/* admin queue entries: NVME_AQ_DEPTH unless shrunk */
 	u32 max_namespaces;
 	atomic_t abort_limit;
 	u8 vwc;
